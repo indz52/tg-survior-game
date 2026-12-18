@@ -70,7 +70,10 @@
       stickFullRadius: 90,   // палец дальше этого расстояния — герой бежит на полной скорости
       roadWidth: 120,        // ширина улицы
       blockSize: 280,        // размер квартала между улицами
-      tile: 48               // размер плитки тротуара
+      tile: 48,              // размер плитки тротуара
+      waveDuration: 30,      // сколько секунд длится одна волна
+      maxEnemies: 20,        // больше столько врагов на сцене одновременно не бывает
+      spawnMargin: 40        // на сколько за край экрана появляется враг — чтобы не возник «из воздуха»
     };
 
     const COLORS = {
@@ -80,6 +83,24 @@
       curb: '#2c2440',                       // бордюр
       roadLine: 'rgba(255, 196, 77, 0.35)'   // прерывистая разметка
     };
+
+    // Враги: размер, скорость и повадки. Все медленнее героя — от любого можно убежать
+    const ENEMY_TYPES = {
+      vacuum: { radius: 16, speed: 120 },                // робот-пылесос: медленный, основная масса
+      drone: { radius: 10, speed: 190, wobble: 0.7 },    // дрон-разведчик: быстрый и виляет по дороге (wobble — размах виляния)
+      micro: { radius: 18, speed: 75 }                   // микроволновка на ножках: очень медленная
+    };
+
+    // Волны: сколько врагов должно быть вокруг героя (alive), с какой задержкой подъезжают
+    // новые (every, секунд) и из кого волна состоит (mix — новые враги берутся из списка по кругу,
+    // вразброс). Старт спокойный, дальше врагов всё больше. Все волны после таблицы — как последняя
+    const WAVES = [
+      { alive: 4,  every: 6,   mix: ['vacuum'] },
+      { alive: 8,  every: 4.5, mix: ['vacuum', 'vacuum', 'drone'] },
+      { alive: 12, every: 4,   mix: ['vacuum', 'vacuum', 'drone', 'micro'] },
+      { alive: 16, every: 3.5, mix: ['vacuum', 'vacuum', 'drone', 'drone', 'micro'] },
+      { alive: 20, every: 3,   mix: ['vacuum', 'vacuum', 'drone', 'drone', 'micro', 'micro'] }
+    ];
 
     // ==================== 2. TELEGRAM MINI APP ====================
     const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
@@ -109,6 +130,7 @@
 
     let W = 0, H = 0;              // размер игрового экрана в пикселях
     let dpr = 1;                   // во сколько раз физический экран плотнее логического
+    let safeTop = 0;               // отступ сверху, если игра заходит под вырез или строку состояния
     let anchorX = 0, anchorY = 0;  // точка на экране, в которой находится герой
 
     // Подгоняем холст под окно. Вызывается при старте и при каждом изменении размера окна.
@@ -121,6 +143,8 @@
       H = Math.round(rect.height);
       // В Telegram видимая область бывает меньше самой страницы — не рисуем за её пределами
       if (tg && typeof tg.viewportHeight === 'number') H = Math.min(H, Math.round(tg.viewportHeight));
+      // В полноэкранном режиме Telegram игра может заходить под вырез или строку состояния
+      safeTop = tg && typeof tg.contentSafeAreaInsetTop === 'number' ? tg.contentSafeAreaInsetTop : 0;
 
       dpr = Math.min(window.devicePixelRatio || 1, 2);   // больше 2 не нужно — только медленнее
       canvas.width = Math.round(W * dpr);
@@ -181,7 +205,7 @@
     let walked = 0;     // сколько всего прошёл герой
     let tutorial = 1;   // видимость подсказки: 1 — показываем, 0 — скрыли
 
-    function update(dt) {
+    function updatePlayer(dt) {
       player.moving = false;
 
       if (input.pointerId !== null) {
@@ -292,7 +316,132 @@
       }
     }
 
-    // ==================== 7. ОТРИСОВКА ====================
+    // ==================== 7. ВРАГИ И ВОЛНЫ ====================
+    const enemies = [];      // кто сейчас на сцене: { type, x, y, facing, anim }
+    let elapsed = 0;         // сколько секунд длится игра
+    let spawnTimer = 2;      // через сколько секунд подъедет следующий враг
+    let spawnBag = [];       // перемешанный состав волны: кого выпускать следующим
+    let bagPos = 0;          // какой враг из состава следующий
+    let shownWave = 0;       // номер волны, который уже показали игроку
+    let waveFlash = 0;       // «вспышка» номера новой волны в счётчике: от 1 гаснет к 0
+
+    // Перемешать список на месте
+    function shuffle(list) {
+      for (let i = list.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = list[i]; list[i] = list[j]; list[j] = tmp;
+      }
+      return list;
+    }
+
+    // Номер текущей волны: 1, 2, 3… — новая каждые waveDuration секунд
+    function waveNumber() {
+      return Math.floor(elapsed / CONFIG.waveDuration) + 1;
+    }
+
+    // Новый враг появляется за краем экрана — в случайном месте вдоль его периметра
+    function spawnEnemy(type) {
+      const left = player.x - anchorX, top = player.y - anchorY;   // какой кусок мира сейчас виден
+      const m = CONFIG.spawnMargin;
+      let d = Math.random() * 2 * (W + H);   // случайная точка на периметре: идём от левого верхнего угла по часовой стрелке
+      let x, y;
+      if (d < W) { x = left + d; y = top - m; }                         // верхний край
+      else if ((d -= W) < H) { x = left + W + m; y = top + d; }         // правый край
+      else if ((d -= H) < W) { x = left + W - d; y = top + H + m; }     // нижний край
+      else { d -= W; x = left - m; y = top + H - d; }                   // левый край
+      // anim — таймер шагов и роторов; стартует с разного места, чтобы враги не двигались синхронно
+      enemies.push({ type, x, y, facing: x < player.x ? 1 : -1, anim: Math.random() * 10 });
+    }
+
+    // Волны: следим, чтобы вокруг героя было столько врагов, сколько положено для текущей волны
+    function updateWaves(dt) {
+      elapsed += dt;
+      waveFlash = Math.max(0, waveFlash - dt);
+
+      // Сложность берём из таблицы; волны после последней строки проходят так же, как она
+      const number = waveNumber(), wave = WAVES[Math.min(number, WAVES.length) - 1];
+
+      // Началась новая волна: запоминаем её состав и «вспыхиваем» номером в счётчике
+      if (number !== shownWave) {
+        shownWave = number;
+        spawnBag = shuffle(wave.mix.slice());
+        bagPos = 0;
+        if (number > 1) waveFlash = 1;
+      }
+
+      // Следующий враг подъезжает не раньше, чем истечёт таймер
+      spawnTimer -= dt;
+      if (spawnTimer > 0) return;
+      spawnTimer = wave.every;
+
+      // Врагов столько, сколько положено на эту волну, и никогда больше maxEnemies.
+      // Если не хватает шести и больше (герой только что убежал от всех), новые приезжают группами
+      const target = Math.min(wave.alive, CONFIG.maxEnemies);
+      for (let n = 1 + Math.floor((target - enemies.length) / 6); n > 0 && enemies.length < target; n--) {
+        spawnEnemy(spawnBag[bagPos % spawnBag.length]);
+        bagPos++;
+      }
+    }
+
+    // Все враги едут к герою; доехав, останавливаются вплотную и толпятся вокруг
+    function updateEnemies(dt) {
+      const despawnDist = Math.hypot(W, H);   // дальше чем на диагональ экрана от героя врагу не бывать
+
+      for (let i = enemies.length - 1; i >= 0; i--) {
+        const e = enemies[i], type = ENEMY_TYPES[e.type];
+        const dx = player.x - e.x, dy = player.y - e.y;
+        const dist = Math.hypot(dx, dy);
+
+        // Герой убежал и враг отстал за край экрана — тот уезжает со сцены и освобождает место
+        if (dist > despawnDist) { enemies.splice(i, 1); continue; }
+
+        e.anim += dt;
+        if (Math.abs(dx) > 4) e.facing = dx > 0 ? 1 : -1;
+
+        const contact = type.radius + CONFIG.playerRadius;   // ближе этого враг к герою не подходит
+        if (dist > contact) {
+          let ang = Math.atan2(dy, dx);
+          if (type.wobble) ang += Math.sin(e.anim * 5) * type.wobble;   // дрон виляет по дороге
+          const step = Math.min(type.speed * dt, dist - contact);
+          e.x += Math.cos(ang) * step;
+          e.y += Math.sin(ang) * step;
+        }
+      }
+
+      separateEnemies();
+
+      // Герой может наехать на врага сам — тогда враг отходит, а не пропускает героя сквозь себя
+      for (const e of enemies) {
+        const dx = e.x - player.x, dy = e.y - player.y;
+        const contact = ENEMY_TYPES[e.type].radius + CONFIG.playerRadius;
+        const dist = Math.hypot(dx, dy);
+        if (dist < contact) {
+          e.x = player.x + (dist > 0.001 ? dx / dist : 1) * contact;
+          e.y = player.y + (dist > 0.001 ? dy / dist : 0) * contact;
+        }
+      }
+    }
+
+    // Враги не слипаются в одну точку: кто наехал на соседа, того слегка отталкивают
+    function separateEnemies() {
+      for (let i = 0; i < enemies.length; i++) {
+        for (let j = i + 1; j < enemies.length; j++) {
+          const a = enemies[i], b = enemies[j];
+          const dx = b.x - a.x, dy = b.y - a.y;
+          const min = ENEMY_TYPES[a.type].radius + ENEMY_TYPES[b.type].radius;
+          const dist = Math.hypot(dx, dy);
+          if (dist >= min) continue;
+
+          // Совсем совпали — расталкиваем в случайную сторону
+          const ang = dist > 0.001 ? Math.atan2(dy, dx) : Math.random() * Math.PI * 2;
+          const push = (min - dist) / 2;   // каждый отходит на половину наезда
+          a.x -= Math.cos(ang) * push; a.y -= Math.sin(ang) * push;
+          b.x += Math.cos(ang) * push; b.y += Math.sin(ang) * push;
+        }
+      }
+    }
+
+    // ==================== 8. ОТРИСОВКА ====================
     function draw() {
       // Мир бесконечный и «едет» за героем: видно только то, что вокруг него
       const left = player.x - anchorX, top = player.y - anchorY;
@@ -318,9 +467,11 @@
       for (let y = Math.floor(top / PERIOD) * PERIOD; y <= bottom; y += PERIOD) drawRoad(y, left, W, false);
 
       drawBlockLights(left, top, right, bottom);
+      drawEnemies();     // враги живут в мире, как и город
 
       ctx.restore();
       drawPlayer();
+      drawHud();
       drawTutorial();
     }
 
@@ -361,6 +512,135 @@
       ctx.restore();
     }
 
+    // Враги: кто ниже на экране, тот рисуется поверх — как будто стоит ближе к нам.
+    // Без мягких ореолов вокруг врагов: на 20 врагах они съедали бы треть всего кадра (проверено
+    // замером). Вместо этого у каждого врага светятся свои детали, а герой со свечением заметнее всех
+    function drawEnemies() {
+      const list = enemies.slice().sort((p, q) => p.y - q.y);
+      for (const e of list) {
+        if (e.type === 'vacuum') drawVacuum(e);
+        else if (e.type === 'drone') drawDrone(e);
+        else drawMicro(e);
+      }
+    }
+
+    // Робот-пылесос: круглая «шайба» с подсветкой по краю и двумя датчиками спереди
+    function drawVacuum(e) {
+      const r = ENEMY_TYPES.vacuum.radius;
+      const x = e.x, y = e.y;
+
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+      ctx.beginPath(); ctx.ellipse(x, y + 5, r, r * 0.45, 0, 0, Math.PI * 2); ctx.fill();
+
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.scale(e.facing, 1);   // датчики смотрят на героя
+
+      // Корпус — приплюснутый круг (смотрим на него сверху и чуть сбоку)
+      ctx.fillStyle = '#1c1428';
+      ctx.beginPath(); ctx.ellipse(0, 0, r + 2, (r + 2) * 0.82, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#5f5878';
+      ctx.beginPath(); ctx.ellipse(0, 0, r, r * 0.82, 0, 0, Math.PI * 2); ctx.fill();
+
+      // Светящаяся полоска бампера — по передней половине
+      ctx.strokeStyle = '#ff2d6f';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath(); ctx.ellipse(0, 0, r - 3, (r - 3) * 0.82, 0, -0.6, 0.6); ctx.stroke();
+
+      // Контейнер для пыли сзади и два датчика спереди
+      ctx.fillStyle = '#2a2440';
+      ctx.beginPath(); ctx.ellipse(-4, 0, 6, 5, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#ffd6e3';
+      ctx.beginPath(); ctx.arc(r - 6, -5, 1.8, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(r - 6, 5, 1.8, 0, Math.PI * 2); ctx.fill();
+
+      ctx.restore();
+    }
+
+    // Дрон-разведчик: небольшой корпус с двумя роторами и красным «глазом», летает над землёй
+    function drawDrone(e) {
+      const r = ENEMY_TYPES.drone.radius;
+      const x = e.x, y = e.y;
+      const bob = Math.sin(e.anim * 7) * 2;   // покачивается в воздухе
+
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+      ctx.beginPath(); ctx.ellipse(x, y + r + 6, r * 0.9, r * 0.35, 0, 0, Math.PI * 2); ctx.fill();
+
+      ctx.save();
+      ctx.translate(x, y - 7 + bob);
+      ctx.scale(e.facing, 1);
+
+      // Роторы: «туманный» диск и крутящаяся лопасть
+      for (const side of [-1, 1]) {
+        const rx = side * 12;
+        ctx.strokeStyle = '#6d6689';
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(side * 5, 0); ctx.lineTo(rx, 0); ctx.stroke();
+        ctx.fillStyle = 'rgba(207, 202, 224, 0.16)';
+        ctx.beginPath(); ctx.arc(rx, 0, 7, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#cfcae0';
+        ctx.beginPath(); ctx.ellipse(rx, 0, 7, 1.3, e.anim * 40 + side, 0, Math.PI * 2); ctx.fill();
+      }
+
+      // Корпус с обводкой и глаз-камера
+      ctx.fillStyle = '#1c1428';
+      ctx.beginPath(); ctx.arc(0, 0, r + 2, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#5d5680';
+      ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#1c1428';
+      ctx.beginPath(); ctx.arc(2, 0, 5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#ff4d4d';
+      ctx.beginPath(); ctx.arc(3, 0, 3, 0, Math.PI * 2); ctx.fill();
+
+      ctx.restore();
+    }
+
+    // Микроволновка на ножках: коробка, в окошке что-то разогревается
+    function drawMicro(e) {
+      const r = ENEMY_TYPES.micro.radius;
+      const x = e.x, y = e.y;
+      const step = Math.sin(e.anim * 9) * 3;          // ножки шагают по очереди
+      const heat = 0.55 + Math.sin(e.anim * 8) * 0.25;   // свет в окошке то ярче, то тише
+
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+      ctx.beginPath(); ctx.ellipse(x, y + r - 2, r, r * 0.4, 0, 0, Math.PI * 2); ctx.fill();
+
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.scale(e.facing, 1);
+
+      // Ножки
+      ctx.fillStyle = '#2a2036';
+      ctx.fillRect(-13, r - 8 + step, 6, 9);
+      ctx.fillRect(7, r - 8 - step, 6, 9);
+
+      // Корпус с обводкой
+      ctx.fillStyle = '#1c1428';
+      ctx.fillRect(-21, -15, 42, 28);
+      ctx.fillStyle = '#8a84a0';
+      ctx.fillRect(-19, -13, 38, 24);
+
+      // Окошко: внутри светится и стоит тарелка
+      ctx.fillStyle = '#1c1428';
+      ctx.fillRect(-15, -9, 22, 16);
+      ctx.globalAlpha = heat;
+      ctx.fillStyle = '#ff8c42';
+      ctx.fillRect(-13, -7, 18, 12);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = '#e9e4f5';
+      ctx.beginPath(); ctx.ellipse(-4, 0, 5, 3, 0, 0, Math.PI * 2); ctx.fill();
+
+      // Панель управления: лампочка и ручка
+      ctx.fillStyle = '#2a2440';
+      ctx.fillRect(10, -9, 7, 16);
+      ctx.fillStyle = '#ff4d4d';
+      ctx.fillRect(12, -6, 3, 3);
+      ctx.fillStyle = '#4a4460';
+      ctx.beginPath(); ctx.arc(13.5, 3, 2.5, 0, Math.PI * 2); ctx.fill();
+
+      ctx.restore();
+    }
+
     function drawTutorial() {
       if (tutorial <= 0) return;
       ctx.globalAlpha = tutorial;
@@ -385,7 +665,43 @@
       ctx.globalAlpha = 1;
     }
 
-    // ==================== 8. ИГРОВОЙ ЦИКЛ ====================
+    // Счётчик сверху: сколько времени прошло и какая идёт волна
+    function drawHud() {
+      const cx = Math.round(W / 2), top = Math.round(safeTop) + 12;
+
+      ctx.fillStyle = 'rgba(10, 8, 20, 0.8)';
+      ctx.fillRect(cx - 52, top, 104, 46);
+
+      ctx.textBaseline = 'middle';
+      ctx.font = 'bold 20px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+      ctx.fillStyle = '#e9e4f5';
+      // Минуты и секунды рисуем от одной точки в разные стороны — цифры не «пляшут»
+      const total = Math.floor(elapsed), s = total % 60;
+      ctx.textAlign = 'right'; ctx.fillText(Math.floor(total / 60) + ':', cx + 4, top + 15);
+      ctx.textAlign = 'left'; ctx.fillText((s < 10 ? '0' : '') + s, cx + 4, top + 15);
+
+      // Новая волна — подпись на секунду «вспыхивает» розовым
+      const text = 'Волна ' + waveNumber();
+      ctx.font = '13px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#e9e4f5';
+      ctx.fillText(text, cx, top + 35);
+      if (waveFlash > 0) {
+        ctx.globalAlpha = waveFlash;
+        ctx.fillStyle = '#ff2d6f';
+        ctx.fillText(text, cx, top + 35);
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    // ==================== 9. ИГРОВОЙ ЦИКЛ ====================
+    // Один шаг игры: герой, волны, враги
+    function update(dt) {
+      updatePlayer(dt);
+      updateWaves(dt);
+      updateEnemies(dt);
+    }
+
     let lastTime = performance.now();
 
     function loop(now) {
