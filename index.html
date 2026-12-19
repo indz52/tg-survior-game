@@ -73,7 +73,8 @@
       tile: 48,              // размер плитки тротуара
       waveDuration: 30,      // сколько секунд длится одна волна
       maxEnemies: 20,        // больше столько врагов на сцене одновременно не бывает
-      spawnMargin: 40        // на сколько за край экрана появляется враг — чтобы не возник «из воздуха»
+      spawnMargin: 40,       // на сколько за край экрана появляется враг — чтобы не возник «из воздуха»
+      iphoneTopInset: 60     // запасной отступ сверху для айфона с вырезом или «островком», пикселей
     };
 
     const COLORS = {
@@ -118,9 +119,11 @@
       if (tg.isVersionAtLeast && tg.isVersionAtLeast('8.0')) tgTry(() => tg.requestFullscreen());
       tgTry(() => tg.setHeaderColor(COLORS.pavement));     // шапка и фон Telegram —
       tgTry(() => tg.setBackgroundColor(COLORS.pavement)); // в цвет игры, без светлой полосы
-      // Telegram поменял высоту окна или вошёл/вышел из полноэкранного режима — подстраиваемся
+      // Telegram поменял высоту окна, вошёл/вышел из полного экрана или прислал отступы от выреза — подстраиваемся
       tg.onEvent('viewportChanged', resizeCanvas);
       tg.onEvent('fullscreenChanged', resizeCanvas);
+      tg.onEvent('contentSafeAreaChanged', resizeCanvas);
+      tg.onEvent('safeAreaChanged', resizeCanvas);
     }
 
     // ==================== 3. ЭКРАН ====================
@@ -130,8 +133,36 @@
 
     let W = 0, H = 0;              // размер игрового экрана в пикселях
     let dpr = 1;                   // во сколько раз физический экран плотнее логического
-    let safeTop = 0;               // отступ сверху, если игра заходит под вырез или строку состояния
+    let safeTop = 0;               // отступ сверху: под вырезом, «островком» или строкой состояния не рисуем
+    let safeTopTimer = 0.5;        // через сколько секунд перепроверить отступ сверху
     let anchorX = 0, anchorY = 0;  // точка на экране, в которой находится герой
+
+    // Айфон с вырезом или «островком»: узнаём по подписи устройства и вытянутому экрану
+    // (у старых айфонов и айпадов экран не такой длинный)
+    const IS_IPHONE_WITH_CUTOUT = (function () {
+      const nav = window.navigator || {};
+      const scr = window.screen;
+      if (!scr || !scr.width || !scr.height) return false;
+      const isIOS = /iPhone|iPod/.test((nav.userAgent || '') + ' ' + (nav.platform || ''));
+      return isIOS && Math.max(scr.width, scr.height) / Math.min(scr.width, scr.height) > 2.05;
+    })();
+
+    // Сколько пикселей сверху не трогать. Берём самое большое из двух источников:
+    //  1) что сообщает Telegram — эти значения приходят с задержкой, уже после загрузки игры;
+    //  2) запас: если это айфон с вырезом или «островком» и игра занимает весь экран по высоте,
+    //     а Telegram ещё ничего не сообщил, считаем отступ как у таких айфонов.
+    // Без запаса счётчик однажды оказался ровно под «островком» (iPhone 17)
+    function measureSafeTop() {
+      let top = 0;
+      if (tg) {
+        if (tg.contentSafeAreaInset && typeof tg.contentSafeAreaInset.top === 'number') top = Math.max(top, tg.contentSafeAreaInset.top);
+        if (tg.safeAreaInset && typeof tg.safeAreaInset.top === 'number') top = Math.max(top, tg.safeAreaInset.top);
+      }
+      if (IS_IPHONE_WITH_CUTOUT && window.screen && Math.abs(window.innerHeight - window.screen.height) <= 4) {
+        top = Math.max(top, CONFIG.iphoneTopInset);
+      }
+      return top;
+    }
 
     // Подгоняем холст под окно. Вызывается при старте и при каждом изменении размера окна.
     function resizeCanvas() {
@@ -143,8 +174,8 @@
       H = Math.round(rect.height);
       // В Telegram видимая область бывает меньше самой страницы — не рисуем за её пределами
       if (tg && typeof tg.viewportHeight === 'number') H = Math.min(H, Math.round(tg.viewportHeight));
-      // В полноэкранном режиме Telegram игра может заходить под вырез или строку состояния
-      safeTop = tg && typeof tg.contentSafeAreaInsetTop === 'number' ? tg.contentSafeAreaInsetTop : 0;
+      // В полном экране игра заходит под вырез, «островок» или строку состояния — верх оставляем свободным
+      safeTop = measureSafeTop();
 
       dpr = Math.min(window.devicePixelRatio || 1, 2);   // больше 2 не нужно — только медленнее
       canvas.width = Math.round(W * dpr);
@@ -665,31 +696,37 @@
       ctx.globalAlpha = 1;
     }
 
-    // Счётчик сверху: сколько времени прошло и какая идёт волна
+    // Счётчик сверху: сколько времени прошло и какая идёт волна. Крупный — его читают быстрым взглядом
+    const HUD_W = 176, HUD_H = 84, HUD_GAP = 14;   // ширина, высота плашки и отступ от безопасного края
+
     function drawHud() {
-      const cx = Math.round(W / 2), top = Math.round(safeTop) + 12;
+      const cx = Math.round(W / 2), top = Math.round(safeTop) + HUD_GAP;
 
-      ctx.fillStyle = 'rgba(10, 8, 20, 0.8)';
-      ctx.fillRect(cx - 52, top, 104, 46);
+      ctx.fillStyle = 'rgba(10, 8, 20, 0.82)';
+      ctx.fillRect(cx - HUD_W / 2, top, HUD_W, HUD_H);
+      ctx.strokeStyle = 'rgba(94, 231, 255, 0.28)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(cx - HUD_W / 2 + 0.5, top + 0.5, HUD_W - 1, HUD_H - 1);
 
-      ctx.textBaseline = 'middle';
-      ctx.font = 'bold 20px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
-      ctx.fillStyle = '#e9e4f5';
-      // Минуты и секунды рисуем от одной точки в разные стороны — цифры не «пляшут»
+      // Время: минуты и секунды рисуем от одной точки в разные стороны — цифры не «пляшут»
       const total = Math.floor(elapsed), s = total % 60;
-      ctx.textAlign = 'right'; ctx.fillText(Math.floor(total / 60) + ':', cx + 4, top + 15);
-      ctx.textAlign = 'left'; ctx.fillText((s < 10 ? '0' : '') + s, cx + 4, top + 15);
+      ctx.textBaseline = 'middle';
+      ctx.font = 'bold 32px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'right'; ctx.fillText(Math.floor(total / 60) + ':', cx + 7, top + 27);
+      ctx.textAlign = 'left'; ctx.fillText((s < 10 ? '0' : '') + s, cx + 7, top + 27);
 
-      // Новая волна — подпись на секунду «вспыхивает» розовым
-      const text = 'Волна ' + waveNumber();
-      ctx.font = '13px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+      // Волна — крупно и голубым, чтобы сразу было видно, какая идёт.
+      // Новая волна на секунду «вспыхивает» розовым
+      const text = 'ВОЛНА ' + waveNumber();
+      ctx.font = 'bold 19px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillStyle = '#e9e4f5';
-      ctx.fillText(text, cx, top + 35);
+      ctx.fillStyle = '#5ee7ff';
+      ctx.fillText(text, cx, top + 63);
       if (waveFlash > 0) {
         ctx.globalAlpha = waveFlash;
         ctx.fillStyle = '#ff2d6f';
-        ctx.fillText(text, cx, top + 35);
+        ctx.fillText(text, cx, top + 63);
         ctx.globalAlpha = 1;
       }
     }
@@ -700,6 +737,13 @@
       updatePlayer(dt);
       updateWaves(dt);
       updateEnemies(dt);
+
+      // Отступ сверху Telegram присылает с задержкой — раз в полсекунды перепроверяем его
+      safeTopTimer -= dt;
+      if (safeTopTimer <= 0) {
+        safeTopTimer = 0.5;
+        if (measureSafeTop() !== safeTop) resizeCanvas();
+      }
     }
 
     let lastTime = performance.now();
